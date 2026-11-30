@@ -27,3 +27,4 @@ graft/.cache/
 # Personal runtime settings written by the web app
 /voices.json
 /pronunciations.json
+.cache/

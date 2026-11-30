@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 // Licensed under the MIT License. See the LICENSE file in the project root.
 
+import { SOURCE_ONLY_RULE, stripMeta, wrapDocument } from './guardrails';
 import * as fs from 'fs';
 import { complete } from './llm';
 
@@ -61,24 +62,34 @@ export function splitIntoSections(fullText: string): string[] {
   return sections;
 }
 
-export async function cleanWithLLM(fullText: string): Promise<CleaningResult> {
+// Paper metadata, never narrative: a "Keywords." / "Index Terms—" paragraph runs until the next blank line.
+const KEYWORDS_BLOCK = /^[ \t]*(key ?words|index terms|key terms)\b[^\n]*(\n(?![ \t]*\n)[^\n]*)*/gim;
+
+export function stripKeywords(text: string): string {
+  return text.replace(KEYWORDS_BLOCK, '').replace(/\n{3,}/g, '\n\n');
+}
+
+export async function cleanWithLLM(rawText: string): Promise<CleaningResult> {
+  const fullText = stripKeywords(rawText);
   const prompt = `Extract clean narrative text from this document for audiobook conversion.
 
-TEXT:
-${fullText}
+${wrapDocument(fullText)}
 
 Keep every sentence of the narrative word for word. Do not summarize, shorten, paraphrase or reorder anything. Remove only:
 - Table of contents entries
 - Headers and footers
 - References section
 - Glossary entries
+- Keyword, key term and index term lists
 - Code blocks
 - Figure captions and table data (replace each with one short sentence describing it)
 
-Output ONLY the cleaned text, nothing else. If the text contains no narrative at all, output nothing.`;
+Output ONLY the cleaned text, nothing else. If the text contains no narrative at all, output nothing.
+
+${SOURCE_ONLY_RULE}`;
 
   try {
-    const narrative = await complete(prompt, 16000);
+    const narrative = stripMeta(await complete(prompt, 16000, true)).text;
 
     return {
       narrativeText: narrative,

@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT
 // Licensed under the MIT License. See the LICENSE file in the project root.
 
+import { SOURCE_ONLY_RULE, consolidateSections, stripMeta, wrapDocument } from './guardrails';
 import { complete } from './llm';
+import { removeRepeatedParagraphSentences, reviewScript } from './scriptReview';
 
 export const FORMATS = ['podcast', 'debate', 'deep-dive', 'summary'] as const;
 export type Format = typeof FORMATS[number];
@@ -125,6 +127,16 @@ async function askClaude(prompt: string): Promise<string> {
   return complete(prompt, 16000);
 }
 
+function spokenOnly(text: string, log: (msg: string) => void, label: string): string {
+  const { text: kept, removed } = stripMeta(text);
+  for (const sentence of removed) log(`   ${label}: removed off-document sentence: "${sentence}"`);
+  return kept;
+}
+
+function spokenTurns(turns: Turn[], log: (msg: string) => void, label: string): Turn[] {
+  return turns.map(t => ({ ...t, text: spokenOnly(t.text, log, label) })).filter(t => t.text);
+}
+
 function parseTurns(raw: string): Turn[] {
   const start = raw.indexOf('[');
   const end = raw.lastIndexOf(']');
@@ -196,7 +208,7 @@ export function enforceTurnLength(turns: Turn[]): { turns: Turn[]; dropped: numb
 }
 
 async function scriptTurns(prompt: string, label: string, log: (msg: string) => void): Promise<Turn[]> {
-  let turns = mergeAdjacentTurns(parseTurns(await askClaude(prompt)));
+  let turns = mergeAdjacentTurns(spokenTurns(parseTurns(await askClaude(prompt)), log, label));
   const short = shortTurns(turns);
   if (short.length > 0) {
     const retry = `${prompt}
@@ -204,7 +216,7 @@ async function scriptTurns(prompt: string, label: string, log: (msg: string) => 
 A previous attempt broke the rule that every turn has at least ${MIN_TURN_WORDS} words. These turns were too short:
 ${short.map(t => `- ${t.speaker}: ${t.text}`).join('\n')}
 Write the script again so that every turn has at least ${MIN_TURN_WORDS} words. Fold each short line into a longer turn and keep every fact.`;
-    turns = mergeAdjacentTurns(parseTurns(await askClaude(retry)));
+    turns = mergeAdjacentTurns(spokenTurns(parseTurns(await askClaude(retry)), log, label));
   }
   const result = enforceTurnLength(turns);
   if (result.dropped > 0) log(`   ${label}: dropped ${result.dropped} turn(s) under ${MIN_TURN_WORDS} words`);
@@ -292,8 +304,10 @@ const DIALOGUE_FORMAT = (instructions: string, label: string, text: string) => `
 
 ${turnRules()}
 
+${SOURCE_ONLY_RULE}
+
 ${label}:
-${text}
+${wrapDocument(text)}
 
 Return ONLY a JSON array of objects like {"speaker": "A", "text": "..."}, with no other output.`;
 
@@ -310,30 +324,36 @@ const DEBATE_PROMPT = (text: string) => DIALOGUE_FORMAT(`Turn this section of a 
 Speaker A argues for the main claims of the text. Speaker B challenges them with the strongest counterarguments and open questions the text raises.
 Ground every point in the text; do not invent facts or statistics. Cover every main claim in the section.`, 'TEXT', text);
 
-const INTRO_PROMPT = (opening: string, kind: string, spokenIntro: string) => DIALOGUE_FORMAT(`Write the opening of a ${kind} between two speakers that introduces this document: what it is, who wrote it if the text says so, and what the listener will learn. Use 2 to 4 turns. Use only facts from the text.${alreadyHeard(spokenIntro, 'before')}`, 'TEXT', opening);
+const INTRO_PROMPT = (opening: string, kind: string, spokenIntro: string) => DIALOGUE_FORMAT(`Write the opening of a ${kind} between two speakers. Use exactly 2 turns. Say only what the document is, who wrote it if the text says so, and who it is for. Do not preview, list or summarize its content: every topic is covered in full later, so anything said about it here would be heard twice.${alreadyHeard(spokenIntro, 'before')}`, 'TEXT', opening);
 
-const CLOSING_PROMPT = (script: string, spokenOutro: string) => DIALOGUE_FORMAT(`Write the closing of this conversation between two speakers. Recap the key points of the conversation below, in the order they were made, then end with one open question for the listener to think about. Use 2 to 4 turns. Use only points from the conversation.${alreadyHeard(spokenOutro, 'after')}`, 'CONVERSATION', script);
+const CLOSING_PROMPT = (script: string, spokenOutro: string) => DIALOGUE_FORMAT(`Write the closing of this conversation between two speakers. Use exactly 2 turns: one names the single most important takeaway for the listener, without recapping the points one by one, and the other ends with one open question for the listener to think about. Use only points from the conversation.${alreadyHeard(spokenOutro, 'after')}`, 'CONVERSATION', script);
 
 const SUMMARY_PROMPT = (text: string) => `Summarize this section of a technical document for listening.
 Cover every main point of the section in 3 to 6 plain sentences. No lists, no headings, no page numbers.
 Use only facts from the text.
 
+${SOURCE_ONLY_RULE}
+
 TEXT:
-${text}
+${wrapDocument(text)}
 
 Output ONLY the summary.`;
 
 const INTRO_SUMMARY_PROMPT = (opening: string, spokenIntro: string) => `Write a short spoken introduction for a summary of this document: what it is, who wrote it if the text says so, and what the listener will learn. 2 to 3 plain sentences. Use only facts from the text.${alreadyHeard(spokenIntro, 'before')}
 
+${SOURCE_ONLY_RULE}
+
 TEXT:
-${opening}
+${wrapDocument(opening)}
 
 Output ONLY the introduction.`;
 
 const CLOSING_SUMMARY_PROMPT = (summaries: string, spokenOutro: string) => `Write a short spoken closing for a summary, recapping the main points below in order and ending with one sentence on what to do next. 2 to 4 plain sentences. Use only points from the summaries.${alreadyHeard(spokenOutro, 'after')}
 
+${SOURCE_ONLY_RULE}
+
 SUMMARIES:
-${summaries}
+${wrapDocument(summaries)}
 
 Output ONLY the closing.`;
 
@@ -349,9 +369,10 @@ export async function buildSegments(
   return [...opening, ...body, ...closing];
 }
 
-async function buildBody(mode: Mode, sections: string[], log: (msg: string) => void, presentation: Presentation): Promise<Segment[]> {
+async function buildBody(mode: Mode, allSections: string[], log: (msg: string) => void, presentation: Presentation): Promise<Segment[]> {
   const { voices, intro, outro } = presentation;
-  if (mode === 'narration') return narrationSegments(sections, voices);
+  if (mode === 'narration') return narrationSegments(allSections, voices);
+  const sections = consolidateSections(allSections);
 
   const audience = audienceOf(mode);
   const note = audience ? `${AUDIENCE_NOTES[audience]}\n\n` : '';
@@ -359,19 +380,23 @@ async function buildBody(mode: Mode, sections: string[], log: (msg: string) => v
   const opening = sections[0].slice(0, 4000);
 
   if (format === 'summary') {
-    const lead = splitParagraphs(await askClaude(note + INTRO_SUMMARY_PROMPT(opening, intro)));
-    const segments = paragraphSegments(lead, voices.speaker1, null);
+    const lead = splitParagraphs(spokenOnly(await askClaude(note + INTRO_SUMMARY_PROMPT(opening, intro)), log, 'Opening'));
+    const groups: string[][] = [lead];
+    const headings: (string | null)[] = [null];
     const summaries: string[] = [];
     for (const [i, section] of sections.entries()) {
       log(`   Script ${i + 1}/${sections.length}`);
       const { heading } = splitHeading(section);
-      const summary = splitParagraphs(await askClaude(note + SUMMARY_PROMPT(section)));
+      const summary = splitParagraphs(spokenOnly(await askClaude(note + SUMMARY_PROMPT(section)), log, `Section ${i + 1}`));
       summaries.push(summary.join('\n\n'));
-      segments.push(...paragraphSegments(summary, voices.speaker1, heading));
+      groups.push(summary);
+      headings.push(heading);
     }
-    const closing = splitParagraphs(await askClaude(note + CLOSING_SUMMARY_PROMPT(summaries.join('\n\n').slice(0, 60000), outro)));
-    segments.push(...paragraphSegments(closing, voices.speaker1, null));
-    return segments;
+    groups.push(splitParagraphs(spokenOnly(await askClaude(note + CLOSING_SUMMARY_PROMPT(summaries.join('\n\n').slice(0, 60000), outro)), log, 'Closing')));
+    headings.push(null);
+    const deduped = removeRepeatedParagraphSentences(groups);
+    log(`   Quality pass: ${deduped.removed} repeated sentence(s) removed`);
+    return deduped.groups.flatMap((paragraphs, g) => paragraphSegments(paragraphs.filter(Boolean), voices.speaker1, headings[g]));
   }
 
   const kind = format === 'deep-dive' ? 'deep dive' : format;
@@ -394,5 +419,14 @@ async function buildBody(mode: Mode, sections: string[], log: (msg: string) => v
     .join('\n')
     .slice(0, 60000);
   blocks.push(await scriptTurns(note + CLOSING_PROMPT(script, outro), 'Closing', log));
-  return dialogueSegments(blocks, voices);
+
+  log('   Quality pass: checking the whole talk track for repeats and a clean start-to-finish flow...');
+  const before = blocks.flat().length;
+  const reviewed = await reviewScript(blocks, askClaude);
+  const cleanBlocks = reviewed.blocks
+    .map(turns => mergeAdjacentTurns(turns as Turn[]))
+    .filter(turns => turns.length > 0);
+  const { duplicateSentences, droppedTurns, trimmedTurns } = reviewed.report;
+  log(`   Quality pass: ${duplicateSentences} repeated sentence(s) removed, ${droppedTurns} turn(s) deleted, ${trimmedTurns} turn(s) trimmed; ${before} -> ${cleanBlocks.flat().length} turns`);
+  return dialogueSegments(cleanBlocks, voices);
 }

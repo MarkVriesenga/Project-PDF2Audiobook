@@ -111,14 +111,14 @@ async function completeOpenAi(prompt: string, maxTokens: number, model: string, 
   return (data.choices?.[0]?.message?.content ?? '').trim();
 }
 
-export async function complete(prompt: string, maxTokens = 16000): Promise<string> {
+export async function complete(prompt: string, maxTokens = 16000, allowEmpty = false): Promise<string> {
   assertLlmReady();
   const info = llmProvider();
   const model = llmModel();
   const text = info.id === 'anthropic'
     ? await completeAnthropic(prompt, maxTokens, model, keyFor(info))
     : await completeOpenAi(prompt, maxTokens, model, baseUrlFor(info), keyFor(info));
-  if (!text) throw new Error(`${info.label} returned no text for model ${model}.`);
+  if (!text && !allowEmpty) throw new Error(`${info.label} returned no text for model ${model}.`);
   return text;
 }
 
