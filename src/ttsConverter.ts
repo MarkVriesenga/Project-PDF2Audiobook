@@ -562,7 +562,7 @@ export class TTSConverter {
     };
   }
 
-  async convertSegmentsToAudio(segments: Segment[], config: AudiobookConfig): Promise<AudioSegment> {
+  async convertSegmentsToAudio(segments: Segment[], config: AudiobookConfig, signal?: AbortSignal): Promise<AudioSegment> {
     if (voiceServerId() === 'heygen') return this.convertWithHeyGen(segments, config);
     const parts: AudioPart[] = [];
     const dialogue = usesDialogueApi();
@@ -575,6 +575,7 @@ export class TTSConverter {
 
     let i = 0;
     while (i < segments.length) {
+      signal?.throwIfAborted();
       const segment = segments[i];
 
       let end = i;

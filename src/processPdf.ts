@@ -22,8 +22,12 @@ export async function processPdf(
   mode: Mode,
   log: (msg: string) => void = console.log,
   presentation: Presentation = { voices: DEFAULT_VOICES, intro: '', outro: '' },
+  signal?: AbortSignal,
 ): Promise<ProcessResult> {
   const fs = await import('fs');
+  const rawLog = log;
+  // Script building only reports through log, so checking here stops it between LLM calls.
+  log = (msg: string) => { signal?.throwIfAborted(); rawLog(msg); };
   const outputFile = path.basename(filePath).replace(/\.pdf$/i, `-${mode}.mp3`);
 
   log('1️⃣  Extracting PDF...');
@@ -37,6 +41,7 @@ export async function processPdf(
   log(`2️⃣  Intelligent cleaning (Claude) of ${sections.length} sections...`);
   const cleanedSections: string[] = [];
   for (let i = 0; i < sections.length; i++) {
+    signal?.throwIfAborted();
     const cleaned = await cleanWithLLM(sections[i]);
     log(`   Section ${i + 1}/${sections.length}: ${sections[i].length} -> ${cleaned.narrativeText.length} chars`);
     if (cleaned.narrativeText) cleanedSections.push(cleaned.narrativeText);
@@ -53,7 +58,8 @@ export async function processPdf(
   };
   const conv = new TTSConverter(ttsConfig);
   log(`4️⃣  Generating audio with ${ttsModel()}${usesDialogueApi() ? ' (dialogue takes)' : ''}...`);
-  const audio = await conv.convertSegmentsToAudio(segments, ttsConfig);
+  const audio = await conv.convertSegmentsToAudio(segments, ttsConfig, signal);
+  signal?.throwIfAborted();
 
   fs.mkdirSync(outputDir, { recursive: true });
   const audioPath = path.join(outputDir, outputFile);

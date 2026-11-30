@@ -5,7 +5,7 @@
 import * as http from 'http';
 import * as fs from 'fs';
 import * as path from 'path';
-import { randomUUID } from 'crypto';
+import { randomUUID, createHash } from 'crypto';
 import { processPdf } from './processPdf';
 import { getConfig } from './config';
 import { AUDIENCES, MODES, parseMode, Mode, DEFAULT_VOICES, Presentation } from './modes';
@@ -13,7 +13,7 @@ import { VOICE_IDS, ElevenLabsTTS, ttsModel, voiceSettingsFor } from './ttsConve
 import { DEFAULT_TUNING, TUNING_RANGES, readTunings, tuningOf, validateTuning, writeTuning } from './voiceSettings';
 import { audioTagsEnabled } from './ttsConverter';
 import { PREVIEW_CASES } from './previewCases';
-import { assertLlmReady, LLM_PROVIDERS, llmModel, llmProvider, providerInfo, baseUrlFor, keyFor, listModels } from './llm';
+import { complete, assertLlmReady, LLM_PROVIDERS, llmModel, llmProvider, providerInfo, baseUrlFor, keyFor, listModels } from './llm';
 import { VOICE_SERVERS, voiceServerId } from './voiceServer';
 import { heygenKey, listHeyGenVoices, synthesizeHeyGen } from './heygen';
 import { readSettings, writeSettings, setEnvValue, MAX_TEXT_CHARS } from './settings';
@@ -44,7 +44,7 @@ interface Job {
   id: string;
   file: string;
   mode: Mode;
-  status: 'running' | 'done' | 'failed';
+  status: 'running' | 'done' | 'failed' | 'cancelled';
   step: number;
   sectionsDone: number;
   sectionsTotal: number;
@@ -57,6 +57,7 @@ interface Job {
 
 const jobs = new Map<string, Job>();
 let activeJob: Job | null = null;
+let activeAbort: AbortController | null = null;
 
 const MODE_INFO: Record<string, string> = {
   narration: 'One voice reads the cleaned text, section by section.',
@@ -109,6 +110,7 @@ select { width:100%; padding:8px; border-radius:6px; border:1px solid var(--line
 .hint { color:var(--muted); font-size:.9rem; margin-top:6px; }
 .pron-row { display:flex; align-items:center; gap:8px; padding:6px 0; border-bottom:1px solid var(--line); }
 .pron-row label { flex:1; margin:0; }
+.pron-edit { flex:1; min-width:0; }
 .tabs { display:flex; gap:8px; margin-top:12px; }
 .tab { padding:8px 14px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--muted); font:inherit; cursor:pointer; }
 .tab.active { color:var(--fg); border-color:var(--accent); font-weight:600; }
@@ -152,6 +154,10 @@ audio { width:100%; margin-top:10px; }
 .lib .name { font-weight:600; word-break:break-all; }
 .lib .info { color:var(--muted); font-size:.85rem; }
 .lib a { color:var(--accent); }
+.lib .right { display:flex; align-items:center; gap:10px; }
+.lib .icon { background:none; border:1px solid transparent; border-radius:6px; padding:4px 6px; line-height:1; color:var(--muted); display:inline-flex; }
+.lib .icon:hover { border-color:var(--line); color:inherit; }
+.lib .icon.danger:hover { color:#c0392b; }
 .empty { color:var(--muted); }
 [hidden] { display:none !important; }
 </style>
@@ -192,7 +198,7 @@ audio { width:100%; margin-top:10px; }
 <label for="outro">Outroduction (read at the end of the audiobook)</label>
 <textarea id="outro" rows="4" placeholder="Leave empty for no outroduction"></textarea>
 <div class="actions"><button class="ghost" id="saveText">Save introduction and outroduction for this mode</button></div>
-<div class="actions"><button class="primary" id="go" disabled>Convert</button></div>
+<div class="actions"><button class="primary" id="go" disabled>Convert</button><button id="stop" type="button" hidden>Stop</button></div>
 </section>
 
 <section class="card" id="progressCard" hidden>
@@ -286,6 +292,7 @@ audio { width:100%; margin-top:10px; }
 </div>
 <div class="actions"><button class="ghost" id="pronAdd" type="button">Add spelling</button><button class="primary" id="pronSave" type="button">Save pronunciations</button></div>
 <audio id="pronAudio" controls hidden style="width:100%;margin-top:12px"></audio>
+<div class="msg info" id="pronSuggest" hidden style="margin-top:12px"></div>
 
 <details style="margin-top:18px">
 <summary><strong>Guide: writing phonetic spellings</strong></summary>
@@ -355,6 +362,8 @@ $('theme').onclick = () => {
 };
 
 function showMessage(kind, text) {
+  // The owner asked for status and confirmation messages to stay hidden; only errors are shown.
+  if (kind !== 'error') return;
   const box = document.createElement('div');
   box.className = 'msg ' + kind;
   box.setAttribute('role', kind === 'error' ? 'alert' : 'status');
@@ -413,7 +422,7 @@ drop.addEventListener('drop', e => setFile(e.dataTransfer.files[0]));
 
 function renderJob(job) {
   $('progressCard').hidden = false;
-  $('jobTitle').textContent = (job.status === 'running' ? 'Converting ' : job.status === 'done' ? 'Finished ' : 'Failed ') + job.file + ' (' + job.mode + ')';
+  $('jobTitle').textContent = (job.status === 'running' ? 'Converting ' : job.status === 'done' ? 'Finished ' : job.status === 'cancelled' ? 'Stopped ' : 'Failed ') + job.file + ' (' + job.mode + ')';
   [...$('steps').children].forEach((li, i) => {
     const n = i + 1;
     li.className = job.status === 'done' || n < job.step ? 'done' : n === job.step && job.status === 'running' ? 'active' : '';
@@ -439,9 +448,13 @@ async function poll(id) {
     const job = await res.json();
     if (!res.ok) throw new Error(job.error || res.statusText);
     renderJob(job);
-    if (job.status === 'running') { timer = setTimeout(() => poll(id), 1500); return; }
+    if (job.status === 'running') { $('stop').hidden = false; timer = setTimeout(() => poll(id), 1500); return; }
+    $('stop').hidden = true;
+    $('stop').disabled = false;
     go.disabled = !file;
-    if (job.status === 'done') {
+    if (job.status === 'cancelled') {
+      return;
+    } else if (job.status === 'done') {
       showMessage('success', 'Done: ' + job.result.file + ' — ' + job.result.sections + ' sections, ' + fmtTime(job.result.durationSeconds) + '.');
       loadLibrary(job.result.file);
     } else {
@@ -468,13 +481,38 @@ go.onclick = async () => {
   }
 };
 
+$('stop').onclick = async () => {
+  $('stop').disabled = true;
+  try {
+    const res = await fetch('/jobs/stop', { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || res.statusText);
+  } catch (err) {
+    showMessage('error', 'Could not stop: ' + err.message);
+    $('stop').disabled = false;
+  }
+};
+
+function hiddenLibraryItems() {
+  try { return JSON.parse(localStorage.getItem('hiddenLibrary') || '[]'); } catch { return []; }
+}
+let libraryItems = [];
+function hideLibraryItem(file) {
+  const it = libraryItems.find(x => x.file === file);
+  if (!it) return;
+  const list = hiddenLibraryItems(); list.push(it.file + '|' + it.modified);
+  try { localStorage.setItem('hiddenLibrary', JSON.stringify(list)); } catch {}
+}
 async function loadLibrary(highlight) {
   const lib = $('lib');
   try {
     const res = await fetch('/library');
-    const items = await res.json();
+    let items = await res.json();
     if (!res.ok) throw new Error(items.error || res.statusText);
+    libraryItems = items;
     lib.innerHTML = '';
+    const hidden = hiddenLibraryItems();
+    items = items.filter(it => !hidden.includes(it.file + '|' + it.modified));
     if (!items.length) { lib.innerHTML = '<li class="empty">No audiobooks yet.</li>'; return; }
     for (const it of items) {
       const li = document.createElement('li');
@@ -483,10 +521,23 @@ async function loadLibrary(highlight) {
       const name = document.createElement('div'); name.className = 'name'; name.textContent = it.file;
       const info = document.createElement('div'); info.className = 'info'; info.textContent = fmtSize(it.sizeBytes) + ' · ' + new Date(it.modified).toLocaleString();
       left.append(name, info);
-      const right = document.createElement('div');
+      const right = document.createElement('div'); right.className = 'right';
       const play = document.createElement('button'); play.className = 'ghost'; play.textContent = 'Play';
-      const dl = document.createElement('a'); dl.href = it.url + '?download=1'; dl.download = it.file; dl.textContent = 'Download'; dl.style.marginLeft = '10px';
-      right.append(play, dl);
+      const dl = document.createElement('a'); dl.href = it.url + '?download=1'; dl.download = it.file; dl.textContent = 'Download';
+      const del = document.createElement('button'); del.className = 'icon danger'; del.title = 'Delete audiobook'; del.setAttribute('aria-label', 'Delete audiobook');
+      del.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6"/></svg>';
+      const close = document.createElement('button'); close.className = 'icon'; close.title = 'Remove from library'; close.setAttribute('aria-label', 'Remove from library');
+      close.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+      close.onclick = () => { hideLibraryItem(it.file); li.remove(); if (!lib.children.length) lib.innerHTML = '<li class="empty">No audiobooks yet.</li>'; };
+      del.onclick = async () => {
+        if (!confirm('Delete ' + it.file + ' from disk? This cannot be undone.')) return;
+        try {
+          const r = await fetch(it.url, { method: 'DELETE' });
+          if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+          li.remove(); if (!lib.children.length) lib.innerHTML = '<li class="empty">No audiobooks yet.</li>';
+        } catch (err) { showMessage('error', 'Could not delete: ' + err.message); }
+      };
+      right.append(play, dl, del, close);
       row.append(left, right);
       li.append(row);
       const addPlayer = () => {
@@ -780,22 +831,58 @@ function renderPronList() {
     box.type = 'checkbox';
     box.id = 'pron-ok-' + i;
     box.checked = r.approved;
-    box.onchange = () => { pronRules[i].approved = box.checked; renderPronCount(); };
-    const label = document.createElement('label');
-    label.htmlFor = box.id;
-    label.className = 'check';
-    label.append(box, ' ' + r.word + '  →  ' + r.say);
+    box.setAttribute('aria-label', 'Use this spelling in audio');
+    box.onchange = () => { pronRules[i].approved = box.checked; renderPronCount(); autoSavePronunciations(); };
+    const word = document.createElement('input');
+    word.type = 'text';
+    word.className = 'pron-edit';
+    word.value = r.word;
+    word.setAttribute('aria-label', 'Word as written');
+    word.onchange = () => {
+      const value = word.value.trim();
+      if (value === pronRules[i].word) return;
+      if (!value || pronRules.some((o, j) => j !== i && o.word.toLowerCase() === value.toLowerCase())) {
+        showMessage('error', value ? '"' + value + '" is already in the list.' : 'The word cannot be empty.');
+        word.value = pronRules[i].word;
+        return;
+      }
+      pronRules[i].word = value;
+      autoSavePronunciations();
+    };
+    const arrow = document.createElement('span');
+    arrow.textContent = '→';
+    const say = document.createElement('input');
+    say.type = 'text';
+    say.className = 'pron-edit';
+    say.value = r.say;
+    say.setAttribute('aria-label', 'How it is said');
+    say.onchange = () => {
+      const value = say.value.trim();
+      if (value === pronRules[i].say) return;
+      if (!value) { showMessage('error', 'How it is said cannot be empty.'); say.value = pronRules[i].say; return; }
+      pronRules[i].say = value;
+      autoSavePronunciations();
+    };
     const play = document.createElement('button');
     play.type = 'button';
     play.className = 'ghost';
     play.textContent = 'Play';
-    play.onclick = () => playPronunciation(r.say, play);
+    // Plays what is in the box now, so a tweak can be heard before it is saved.
+    play.onclick = () => { say.onchange(); playPronunciation(pronRules[i].say, play); };
+    for (const input of [word, say]) {
+      input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); input.onchange(); if (input === say) play.click(); } });
+    }
     const remove = document.createElement('button');
     remove.type = 'button';
     remove.className = 'ghost';
     remove.textContent = 'Remove';
-    remove.onclick = () => { pronRules.splice(i, 1); renderPronList(); };
-    row.append(label, play, remove);
+    remove.onclick = () => { stopPronAudio(); pronRules.splice(i, 1); renderPronList(); autoSavePronunciations(); };
+    const suggest = document.createElement('button');
+    suggest.type = 'button';
+    suggest.className = 'ghost';
+    suggest.textContent = 'Suggest spellings';
+    suggest.onclick = () => suggestSpellings(i, suggest);
+    row.append(box, word, arrow, say, play, suggest, remove);
     list.append(row);
   });
   renderPronCount();
@@ -805,10 +892,19 @@ function renderPronCount() {
   $('pronCount').textContent = pronRules.filter(r => r.approved).length + ' of ' + pronRules.length + ' spellings ticked.';
 }
 
+function stopPronAudio() {
+  const audio = $('pronAudio');
+  audio.pause();
+  if (audio.src) URL.revokeObjectURL(audio.src);
+  audio.removeAttribute('src');
+  audio.hidden = true;
+}
+
 async function playPronunciation(say, button) {
+  stopPronAudio();
   button.disabled = true;
   try {
-    const res = await fetch('/pronunciations/play', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ say: say }) });
+    const res = await fetch('/pronunciations/play', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ say: say, speaker1: $('speaker1').value, speaker2: $('speaker2').value }) });
     if (!res.ok) {
       const data = await res.json();
       throw new Error(data.error || res.statusText);
@@ -825,25 +921,107 @@ async function playPronunciation(say, button) {
   }
 }
 
+async function suggestSpellings(i, button) {
+  const rule = pronRules[i];
+  button.disabled = true;
+  button.textContent = 'Thinking...';
+  try {
+    const res = await fetch('/pronunciations/suggest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ word: rule.word, say: rule.say }) });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || res.statusText);
+    const box = $('pronSuggest');
+    box.innerHTML = '';
+    const head = document.createElement('p');
+    head.className = 'hint';
+    head.textContent = 'Suggestions for ' + rule.word + '. Play each, then Use the one that sounds right.';
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'close';
+    close.setAttribute('aria-label', 'Close');
+    close.textContent = '×';
+    close.onclick = () => { box.hidden = true; box.innerHTML = ''; };
+    box.append(close, head);
+    for (const s of data.suggestions) {
+      const row = document.createElement('div');
+      row.className = 'pron-row';
+      const text = document.createElement('span');
+      text.textContent = s.say + (s.why ? '  (' + s.why + ')' : '');
+      const play = document.createElement('button');
+      play.type = 'button';
+      play.className = 'ghost';
+      play.textContent = 'Play';
+      play.onclick = () => playPronunciation(s.say, play);
+      const use = document.createElement('button');
+      use.type = 'button';
+      use.className = 'ghost';
+      use.textContent = 'Use';
+      use.onclick = () => {
+        const target = pronRules.find(r => r.word === rule.word);
+        if (!target) return;
+        target.say = s.say;
+        target.approved = false;
+        box.hidden = true;
+        box.innerHTML = '';
+        renderPronList();
+        autoSavePronunciations();
+      };
+      row.append(text, play, use);
+      box.append(row);
+    }
+    box.hidden = false;
+  } catch (err) {
+    showMessage('error', 'Suggestions failed: ' + err.message);
+  } finally {
+    button.disabled = false;
+    button.textContent = 'Suggest spellings';
+  }
+}
+
 function loadPronunciations() {
-  fetch('/pronunciations')
+  return fetch('/pronunciations')
     .then(r => r.json())
-    .then(d => { pronRules = d.rules; pronLoaded = true; renderPronList(); })
+    .then(d => { if (d.error) throw new Error(d.error); pronRules = d.rules; pronLoaded = true; renderPronList(); })
     .catch(err => showMessage('error', 'Could not load the pronunciations: ' + err.message));
 }
 
-$('pronAdd').onclick = () => {
+let pronSaveTimer = null;
+function autoSavePronunciations() {
+  // Nothing is saved until the list has loaded, so an empty list can never overwrite saved spellings.
+  if (!pronLoaded) return;
+  clearTimeout(pronSaveTimer);
+  pronSaveTimer = setTimeout(savePronunciations, 400);
+}
+
+// Returns true when a typed spelling was added. A half-filled pair is an error; empty fields are not.
+function addTypedSpelling(requireBoth) {
   const word = $('pronWord').value.trim();
   const say = $('pronSay').value.trim();
-  if (!word || !say) { showMessage('error', 'Enter both the word and how it is said.'); return; }
-  if (pronRules.some(r => r.word.toLowerCase() === word.toLowerCase())) { showMessage('error', '"' + word + '" is already in the list.'); return; }
-  pronRules.push({ word: word, say: say, approved: false });
+  if (!word && !say && !requireBoth) return false;
+  if (!word || !say) { showMessage('error', 'Enter both the word and how it is said.'); (word ? $('pronSay') : $('pronWord')).focus(); return null; }
+  const existing = pronRules.find(r => r.word.toLowerCase() === word.toLowerCase());
+  if (existing) {
+    if (existing.say === say) { showMessage('error', '"' + word + '" is already in the list with that spelling.'); return null; }
+    existing.say = say;
+    existing.approved = false;
+  } else {
+    pronRules.push({ word: word, say: say, approved: false });
+  }
   $('pronWord').value = '';
   $('pronSay').value = '';
+  $('pronWord').focus();
   renderPronList();
-};
+  return true;
+}
 
-async function savePronunciations() {
+$('pronAdd').onclick = () => { if (addTypedSpelling(true)) savePronunciations(); };
+for (const id of ['pronWord', 'pronSay']) {
+  $(id).addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $('pronAdd').click(); } });
+}
+
+async function savePronunciations(event) {
+  if (!pronLoaded) { showMessage('error', 'The pronunciation list has not loaded yet, so nothing was saved. Reload the page and try again.'); return; }
+  clearTimeout(pronSaveTimer);
+  if (event && addTypedSpelling(false) === null) return;
   const button = $('pronSave');
   button.disabled = true;
   try {
@@ -852,7 +1030,8 @@ async function savePronunciations() {
     if (!res.ok) throw new Error(data.error || res.statusText);
     pronRules = data.rules;
     renderPronList();
-    showMessage('info', data.approved > 0 ? 'Saved. ' + data.approved + ' ticked spelling(s) sent to ElevenLabs.' : 'Saved. No spellings are ticked, so none are applied.');
+    const unticked = data.rules.length - data.approved;
+    showMessage('info', 'Saved ' + data.rules.length + ' spelling(s). ' + data.approved + ' ticked and used in audio.' + (unticked > 0 ? ' ' + unticked + ' unticked: press Play, then tick each one that sounds right.' : ''));
   } catch (err) {
     showMessage('error', 'Save failed: ' + err.message);
   } finally {
@@ -861,6 +1040,7 @@ async function savePronunciations() {
 }
 
 $('pronSave').onclick = savePronunciations;
+loadPronunciations();
 for (const key of Object.keys(TUNE_FIELDS)) {
   $(TUNE_FIELDS[key]).addEventListener('input', () => { $(TUNE_READOUTS[key]).textContent = Number($(TUNE_FIELDS[key]).value).toFixed(2); });
 }
@@ -914,7 +1094,9 @@ function trackProgress(job: Job, msg: string) {
 
 async function runJob(job: Job, inputPath: string, presentation: Presentation) {
   try {
-    const result = await processPdf(inputPath, config.outputDir, job.mode, msg => trackProgress(job, msg), presentation);
+    const abort = new AbortController();
+    activeAbort = abort;
+    const result = await processPdf(inputPath, config.outputDir, job.mode, msg => trackProgress(job, msg), presentation, abort.signal);
     const file = path.basename(result.outputPath);
     job.result = {
       url: '/output/' + encodeURIComponent(file),
@@ -925,12 +1107,18 @@ async function runJob(job: Job, inputPath: string, presentation: Presentation) {
     };
     job.status = 'done';
   } catch (err) {
-    job.error = err instanceof Error ? err.message : String(err);
-    job.log.push('ERROR: ' + job.error);
-    job.status = 'failed';
+    if (activeAbort?.signal.aborted) {
+      job.log.push('Stopped by user.');
+      job.status = 'cancelled';
+    } else {
+      job.error = err instanceof Error ? err.message : String(err);
+      job.log.push('ERROR: ' + job.error);
+      job.status = 'failed';
+    }
   } finally {
     job.finishedAt = Date.now();
     activeJob = null;
+    activeAbort = null;
   }
 }
 
@@ -1077,13 +1265,76 @@ async function handlePronunciationPost(req: http.IncomingMessage, res: http.Serv
   }
 }
 
+const pronPlayCache = new Map<string, Buffer>();
+
+// The same spelling, voice, tuning and model always return the same audio: the seed is derived from them and the take is kept for repeat presses.
+async function pronunciationTake(say: string, voice: string): Promise<Buffer> {
+  const tuning = tuningOf(voice, readTunings());
+  const model = ttsModel();
+  const key = createHash('sha256').update(JSON.stringify({ say, voice, model, tuning })).digest('hex');
+  const cached = pronPlayCache.get(key) ?? readTakeFile(key);
+  if (cached) { pronPlayCache.set(key, cached); return cached; }
+  const seed = parseInt(key.slice(0, 8), 16);
+  const text = `${say}. We use ${say} every day.`;
+  const audio = await new ElevenLabsTTS().synthesize(text, { pdfPath: '', outputPath: '', voiceProvider: 'elevenlabs', voice }, { tuning: { ...tuning, seed } });
+  pronPlayCache.set(key, audio);
+  writeTakeFile(key, audio);
+  return audio;
+}
+
+// Takes are kept on disk too, so a restart does not replace a take the owner already listened to and approved.
+const TAKE_DIR = path.join(process.cwd(), '.cache', 'pronunciation-takes');
+
+function readTakeFile(key: string): Buffer | undefined {
+  const file = path.join(TAKE_DIR, `${key}.mp3`);
+  return fs.existsSync(file) ? fs.readFileSync(file) : undefined;
+}
+
+function writeTakeFile(key: string, audio: Buffer): void {
+  fs.mkdirSync(TAKE_DIR, { recursive: true });
+  fs.writeFileSync(path.join(TAKE_DIR, `${key}.mp3`), audio);
+}
+
+const SUGGEST_PROMPT = (word: string, say: string) => `A text-to-speech voice mispronounces the term "${word}". It is currently respelled as "${say}".
+Write 4 alternative respellings that an English text-to-speech voice will read correctly and the same way every time. Rules for a good respelling:
+- Use ordinary English words and syllables that have only one common reading, separated by spaces or hyphens.
+- Spell out letters of an acronym as words ("ess", "em", "ell", "vee") so they are not read as a word.
+- Write the stressed syllable in capitals.
+- Avoid letter groups that English reads more than one way (for example "ough", "ea", a lone "c").
+For each, add a short reason. Return ONLY a JSON array like [{"say": "...", "why": "..."}].`;
+
+async function handlePronunciationSuggest(req: http.IncomingMessage, res: http.ServerResponse) {
+  try {
+    const data = await readJson(req);
+    const word = typeof data.word === 'string' ? data.word.trim() : '';
+    const say = typeof data.say === 'string' ? data.say.trim() : '';
+    if (!word || word.length > 100) throw new Error('Enter the word to get suggestions for.');
+    const raw = await complete(SUGGEST_PROMPT(word, say || word), 2000);
+    const start = raw.indexOf('[');
+    const end = raw.lastIndexOf(']');
+    if (start < 0 || end < 0) throw new Error('The language model did not return suggestions.');
+    const parsed = JSON.parse(raw.slice(start, end + 1)) as { say?: unknown; why?: unknown }[];
+    const suggestions = parsed
+      .filter(s => typeof s.say === 'string' && s.say.trim() && s.say.length <= 200)
+      .map(s => ({ say: String(s.say).trim(), why: typeof s.why === 'string' ? s.why.trim() : '' }))
+      .slice(0, 4);
+    if (suggestions.length === 0) throw new Error('The language model did not return suggestions.');
+    sendJson(res, 200, { suggestions });
+  } catch (err) {
+    sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+  }
+}
+
 async function handlePronunciationPlay(req: http.IncomingMessage, res: http.ServerResponse) {
   try {
     const data = await readJson(req);
     const say = typeof data.say === 'string' ? data.say.trim() : '';
     if (!say || say.length > 200) throw new Error('Enter the spelling to play, up to 200 characters.');
     if (voiceServerId() !== 'elevenlabs') throw new Error('Play uses ElevenLabs. Choose ElevenLabs as the voice server to hear spellings.');
-    const audio = await new ElevenLabsTTS().synthesize(say, { pdfPath: '', outputPath: '', voiceProvider: 'elevenlabs', voice: DEFAULT_VOICES.speaker1 }, {});
+    const voices = [voiceNameFrom(data.speaker1 || DEFAULT_VOICES.speaker1), voiceNameFrom(data.speaker2 || DEFAULT_VOICES.speaker2)];
+    const takes: Buffer[] = [];
+    for (const voice of voices) takes.push(await pronunciationTake(say, voice));
+    const audio = Buffer.concat(takes);
     res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Content-Length': audio.length });
     res.end(audio);
   } catch (err) {
@@ -1281,6 +1532,14 @@ function handleLibrary(res: http.ServerResponse) {
   sendJson(res, 200, items);
 }
 
+function handleOutputDelete(res: http.ServerResponse, name: string) {
+  const file = path.basename(name);
+  const full = path.join(config.outputDir, file);
+  if (!/\.mp3$/i.test(file) || !fs.existsSync(full)) return sendJson(res, 404, { error: 'Not found' });
+  fs.unlinkSync(full);
+  sendJson(res, 200, { deleted: file });
+}
+
 function handleOutput(req: http.IncomingMessage, res: http.ServerResponse, name: string, download: boolean) {
   const file = path.basename(name);
   const full = path.join(config.outputDir, file);
@@ -1321,6 +1580,7 @@ const server = http.createServer((req, res) => {
   if (req.method === 'GET' && url.pathname === '/pronunciations') return handlePronunciationGet(res);
   if (req.method === 'POST' && url.pathname === '/pronunciations') return void handlePronunciationPost(req, res);
   if (req.method === 'POST' && url.pathname === '/pronunciations/play') return void handlePronunciationPlay(req, res);
+  if (req.method === 'POST' && url.pathname === '/pronunciations/suggest') return void handlePronunciationSuggest(req, res);
   if (req.method === 'GET' && url.pathname === '/global') return handleGlobalGet(res);
   if (req.method === 'POST' && url.pathname === '/global') return void handleGlobalPost(req, res);
   if (req.method === 'GET' && url.pathname === '/llm') return handleLlmGet(res);
@@ -1329,6 +1589,12 @@ const server = http.createServer((req, res) => {
   if (req.method === 'POST' && url.pathname === '/llm/models') return void handleLlmModels(req, res);
   if (req.method === 'POST' && url.pathname === '/llm') return void handleLlmPost(req, res);
   if (req.method === 'POST' && url.pathname === '/settings') return void handleSettingsPost(req, res);
+  if (req.method === 'POST' && url.pathname === '/jobs/stop') {
+    if (!activeJob || !activeAbort) return sendJson(res, 409, { error: 'No conversion is running.' });
+    activeJob.log.push('Stopping after the current step...');
+    activeAbort.abort();
+    return sendJson(res, 200, { id: activeJob.id });
+  }
   if (req.method === 'GET' && url.pathname === '/jobs/active') return sendJson(res, 200, activeJob);
   if (req.method === 'GET' && url.pathname.startsWith('/jobs/')) {
     const job = jobs.get(url.pathname.slice('/jobs/'.length));
@@ -1336,6 +1602,9 @@ const server = http.createServer((req, res) => {
   }
   if (req.method === 'GET' && url.pathname.startsWith('/output/')) {
     return handleOutput(req, res, decodeURIComponent(url.pathname.slice('/output/'.length)), url.searchParams.has('download'));
+  }
+  if (req.method === 'DELETE' && url.pathname.startsWith('/output/')) {
+    return handleOutputDelete(res, decodeURIComponent(url.pathname.slice('/output/'.length)));
   }
   sendJson(res, 404, { error: 'Not found' });
 });
